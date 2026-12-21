@@ -18,6 +18,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import time
 from pathlib import Path
 
 from vibe_search.library import (
@@ -30,6 +31,10 @@ from vibe_search.library import (
 )
 
 SCOPE = "user-library-read"
+PAGE_DELAY_S = 0.3    # between 50-track pages of Liked Songs
+MAX_WAIT_S = 120       # longer Retry-After than this => stop instead of sleeping
+MAX_SHORT_WAITS = 10   # consecutive short 429s tolerated per call
+ARTIST_DELAY_S = 0.15  # between per-artist genre lookups (one request each)
 
 
 def spotify_client():
@@ -44,7 +49,42 @@ def spotify_client():
 
     load_dotenv()
     # SpotifyOAuth reads SPOTIPY_CLIENT_ID / _SECRET / _REDIRECT_URI from the env.
-    return spotipy.Spotify(auth_manager=SpotifyOAuth(scope=SCOPE), retries=5)
+    # 429 is deliberately NOT in status_forcelist: urllib3 would otherwise sleep
+    # for whatever Retry-After says, uncapped (we have seen ~24 hours). Instead
+    # 429s surface as SpotifyException and `call_with_backoff` decides.
+    return spotipy.Spotify(
+        auth_manager=SpotifyOAuth(scope=SCOPE),
+        retries=5,
+        status_retries=5,
+        backoff_factor=1.0,
+        status_forcelist=(500, 502, 503, 504),
+    )
+
+
+class RateLimited(Exception):
+    """Spotify asked us to wait longer than we are willing to."""
+
+    def __init__(self, retry_after_s: int):
+        self.retry_after_s = retry_after_s
+        super().__init__(f"rate limited for {retry_after_s}s")
+
+
+def call_with_backoff(fn, *args, **kwargs):
+    """Call a spotipy method; sleep through short 429s, give up on long ones."""
+    from spotipy.exceptions import SpotifyException
+
+    for _ in range(MAX_SHORT_WAITS):
+        try:
+            return fn(*args, **kwargs)
+        except SpotifyException as e:
+            if e.http_status != 429:
+                raise
+            wait = int((e.headers or {}).get("Retry-After", 5))
+            if wait > MAX_WAIT_S:
+                raise RateLimited(wait) from e
+            print(f"  rate limited; waiting {wait}s...")
+            time.sleep(wait + 1)
+    raise RateLimited(MAX_WAIT_S)
 
 
 def track_from_spotify(item: dict) -> Track:
@@ -65,7 +105,7 @@ def fetch_saved_tracks(sp, limit: int | None = None) -> tuple[list[Track], dict[
     """Page through Liked Songs. Returns tracks and a track_id -> artist_id map."""
     tracks: list[Track] = []
     artist_ids: dict[str, str] = {}
-    page = sp.current_user_saved_tracks(limit=50)
+    page = call_with_backoff(sp.current_user_saved_tracks, limit=50)
     while page:
         for item in page["items"]:
             t = item.get("track")
@@ -78,7 +118,16 @@ def fetch_saved_tracks(sp, limit: int | None = None) -> tuple[list[Track], dict[
             if limit and len(tracks) >= limit:
                 return tracks, artist_ids
         print(f"  fetched {len(tracks)} tracks...")
-        page = sp.next(page) if page.get("next") else None
+        # Pace ourselves so we stay under the rolling rate limit instead of
+        # bouncing off it (each bounce costs a multi-second wait anyway).
+        time.sleep(PAGE_DELAY_S)
+        try:
+            page = call_with_backoff(sp.next, page) if page.get("next") else None
+        except RateLimited as e:
+            # Keep what we have rather than losing it; re-run after the cooldown.
+            print(f"  STOPPED EARLY: Spotify rate limit, retry in ~{e.retry_after_s / 3600:.1f}h. "
+                  f"Keeping the {len(tracks)} tracks fetched so far.")
+            break
     return tracks, artist_ids
 
 
@@ -94,7 +143,13 @@ def add_genres(sp, tracks: list[Track], artist_ids: dict[str, str]) -> None:
         if not aid:
             continue
         if aid not in cache:
-            artist = sp.artist(aid)
+            try:
+                artist = call_with_backoff(sp.artist, aid)
+            except RateLimited as e:
+                print(f"  STOPPED genre lookups: rate limited ~{e.retry_after_s / 3600:.1f}h; "
+                      "remaining tracks get no genres.")
+                break
+            time.sleep(ARTIST_DELAY_S)
             cache[aid] = "|".join(artist.get("genres") or [])
         t.genres = cache[aid]
     print(f"  looked up genres for {len(cache)} artists")
