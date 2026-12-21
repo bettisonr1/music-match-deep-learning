@@ -2,7 +2,7 @@
 
 Search your music library by vibe: type "rainy day jazz, slow and warm" and get matching tracks, using audio-text (CLAP-style) embeddings. A learning project alongside the NVIDIA Generative AI Multimodal certification.
 
-Status: step 1 (track list + preview audio). See [PLAN.md](PLAN.md).
+Status: step 2 (pretrained CLAP baseline). See [PLAN.md](PLAN.md).
 
 ## Setup
 
@@ -35,5 +35,27 @@ python -m vibe_search.audio              # the rest (about 3s per track; safe to
 
 Check the "lowest-confidence matches" it prints, and look through `data/matches.csv`
 for unmatched tracks. The target is at least 70% of the subset with a clip.
+
+## Step 2: pretrained CLAP baseline
+
+Needs ffmpeg to decode the clips (`brew install ffmpeg`). The first run downloads
+the CLAP model (about 800 MB) from Hugging Face. On an M-series Mac it runs on the GPU via `mps`.
+
+```bash
+# 2a. Embed every matched clip -> data/embeddings/clap.npz
+python -m vibe_search.embed
+
+# 2b. Search by vibe
+python -m vibe_search.search "rainy day jazz, slow and warm" "angry fast punk" -k 10
+
+# 2c. Evaluate: run the queries in eval/queries.txt (edit them to suit your library)...
+python -m vibe_search.evaluate run --name clap-baseline
+#     ...mark each row of data/judgments.csv as relevant 1 or 0, then score
+python -m vibe_search.evaluate score --name clap-baseline
+```
+
+Judgments are stored per (query, track) pair, so a later model only needs its new
+pairs judged. To try another checkpoint, write to a different index file:
+`python -m vibe_search.embed --model laion/clap-htsat-unfused --out data/embeddings/clap-general.npz`.
 
 Run the tests with `pytest`.

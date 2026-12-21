@@ -1,0 +1,29 @@
+# Test queries for evaluate.py: one per line, lines starting with # are ignored.
+# These are starters. Replace or add your own so they cover what's actually in your library.
+# Mix of genre, mood, instrument, tempo, setting and vocal queries.
+
+rainy day jazz, slow and warm
+dreamy shoegaze with washed-out guitars
+upbeat dance track for a party
+sad acoustic song with soft vocals
+aggressive fast punk rock
+chilled lo-fi beats to study to
+epic orchestral music
+funky bassline with horns
+melancholic piano ballad
+summer road trip singalong
+dark moody electronic music
+uplifting gospel choir
+heavy distorted metal riffs
+laid-back reggae groove
+quiet ambient music for sleeping
+80s synth pop
+energetic hip hop with hard drums
+romantic slow dance song
+country music with banjo and fiddle
+instrumental music with no vocals
+female vocals over a soulful groove
+music for a sunny Sunday morning
+late night drive through the city
+nostalgic indie rock
+latin rhythms with percussion
