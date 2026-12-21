@@ -1,0 +1,143 @@
+"""Phase 5 (early): measure search quality with hand-judged precision@10.
+
+There is no ground truth for "does this track fit 'rainy day jazz'?", so you
+judge it yourself, once per (query, track) pair. Judgements are stored by pair,
+not by model, so when a second model returns a track you already judged you
+don't judge it again. That keeps comparisons between models cheap and fair.
+
+Workflow:
+    # 1. Run every query in eval/queries.txt and add new pairs to the judging sheet
+    python -m vibe_search.evaluate run --name clap-music
+
+    # 2. Open data/judgments.csv and put 1 (fits) or 0 (doesn't) in `relevant`
+
+    # 3. Score the run
+    python -m vibe_search.evaluate score --name clap-music
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+from pathlib import Path
+
+from vibe_search.embed import DEFAULT_INDEX
+from vibe_search.library import DEFAULT_SUBSET
+
+QUERIES = Path("eval/queries.txt")
+JUDGMENTS = Path("data/judgments.csv")
+RUNS_DIR = Path("data/eval_runs")
+K = 10
+
+JUDGMENT_COLUMNS = ["query", "track_id", "artist", "title", "relevant"]
+
+
+def read_queries(path: Path) -> list[str]:
+    lines = path.read_text(encoding="utf-8").splitlines()
+    return [ln.strip() for ln in lines if ln.strip() and not ln.lstrip().startswith("#")]
+
+
+def read_judgments(path: Path) -> dict[tuple[str, str], dict]:
+    if not path.exists():
+        return {}
+    with open(path, newline="", encoding="utf-8") as f:
+        return {(r["query"], r["track_id"]): r for r in csv.DictReader(f)}
+
+
+def write_judgments(rows: list[dict], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Sorted by query so all the pairs for one query sit together while judging.
+    rows = sorted(rows, key=lambda r: (r["query"], r["artist"], r["title"]))
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=JUDGMENT_COLUMNS)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def precision_at_k(ranked_ids: list[str], labels: dict[str, str], k: int = K):
+    """Return (precision, number of unjudged results in the top k).
+
+    Unjudged results count as not relevant, so precision is a lower bound until
+    every pair is judged. Dividing by k (not by the number returned) means a
+    library too small to fill the top k is penalised, which is the honest choice.
+    """
+    top = ranked_ids[:k]
+    relevant = sum(labels.get(t, "").strip() == "1" for t in top)
+    unjudged = sum(labels.get(t, "").strip() not in ("0", "1") for t in top)
+    return relevant / k, unjudged
+
+
+def cmd_run(args) -> None:
+    from vibe_search.search import Searcher
+
+    searcher = Searcher(args.index, args.tracks, args.device)
+    queries = read_queries(args.queries)
+    judgments = read_judgments(args.judgments)
+    run_rows, added = [], 0
+    for q in queries:
+        for rank, hit in enumerate(searcher.search(q, K), 1):
+            run_rows.append({"query": q, "rank": rank, "track_id": hit.track_id,
+                             "score": f"{hit.score:.4f}"})
+            if (q, hit.track_id) not in judgments:
+                t = searcher.tracks.get(hit.track_id)
+                judgments[(q, hit.track_id)] = {
+                    "query": q, "track_id": hit.track_id, "relevant": "",
+                    "artist": t.artist if t else "", "title": t.title if t else "",
+                }
+                added += 1
+
+    run_path = args.runs_dir / f"{args.name}.csv"
+    run_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(run_path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=["query", "rank", "track_id", "score"])
+        writer.writeheader()
+        writer.writerows(run_rows)
+    write_judgments(list(judgments.values()), args.judgments)
+    print(f"Ran {len(queries)} queries -> {run_path}")
+    print(f"Added {added} new pairs to judge in {args.judgments}")
+
+
+def cmd_score(args) -> None:
+    run_path = args.runs_dir / f"{args.name}.csv"
+    ranked: dict[str, list[str]] = {}
+    with open(run_path, newline="", encoding="utf-8") as f:
+        for r in sorted(csv.DictReader(f), key=lambda r: int(r["rank"])):
+            ranked.setdefault(r["query"], []).append(r["track_id"])
+
+    labels: dict[str, dict[str, str]] = {}
+    for (q, tid), r in read_judgments(args.judgments).items():
+        labels.setdefault(q, {})[tid] = r["relevant"]
+
+    total_p, total_unjudged = 0.0, 0
+    print(f"{'P@10':>5}  {'unjudged':>8}  query")
+    for q, ids in ranked.items():
+        p, unjudged = precision_at_k(ids, labels.get(q, {}))
+        total_p += p
+        total_unjudged += unjudged
+        print(f"{p:5.2f}  {unjudged:8d}  {q}")
+    mean = total_p / len(ranked) if ranked else 0.0
+    print(f"\nMean P@10 for {args.name}: {mean:.3f} over {len(ranked)} queries")
+    if total_unjudged:
+        print(f"({total_unjudged} results still unjudged and counted as not relevant)")
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(prog="vibe_search.evaluate", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    for name in ("run", "score"):
+        p = sub.add_parser(name)
+        p.add_argument("--name", default="clap-music", help="label for this model/config")
+        p.add_argument("--judgments", type=Path, default=JUDGMENTS)
+        p.add_argument("--runs-dir", type=Path, default=RUNS_DIR)
+        if name == "run":
+            p.add_argument("--queries", type=Path, default=QUERIES)
+            p.add_argument("--index", type=Path, default=DEFAULT_INDEX)
+            p.add_argument("--tracks", type=Path, default=DEFAULT_SUBSET)
+            p.add_argument("--device")
+    args = parser.parse_args(argv)
+    cmd_run(args) if args.cmd == "run" else cmd_score(args)
+
+
+if __name__ == "__main__":
+    main()

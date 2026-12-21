@@ -11,6 +11,9 @@ dependencies = [
     "spotipy>=2.24",
     "requests>=2.31",
     "python-dotenv>=1.0",
+    "numpy>=1.26",
+    "torch>=2.2",
+    "transformers>=4.40",
 ]
 
 [project.optional-dependencies]
