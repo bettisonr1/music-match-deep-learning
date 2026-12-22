@@ -3,7 +3,7 @@
 # Mix of genre, mood, instrument, tempo, setting and vocal queries.
 
 rainy day jazz, slow and warm
-dreamy shoegaze with washed-out guitars
+# dreamy shoegaze with washed-out guitars
 upbeat dance track for a party
 sad acoustic song with soft vocals
 aggressive fast punk rock
@@ -13,17 +13,32 @@ funky bassline with horns
 melancholic piano ballad
 summer road trip singalong
 dark moody electronic music
-uplifting gospel choir
+# uplifting gospel choir
 heavy distorted metal riffs
 laid-back reggae groove
-quiet ambient music for sleeping
+# quiet ambient music for sleeping
 80s synth pop
 energetic hip hop with hard drums
 romantic slow dance song
-country music with banjo and fiddle
+# country music with banjo and fiddle
 instrumental music with no vocals
 female vocals over a soulful groove
 music for a sunny Sunday morning
 late night drive through the city
 nostalgic indie rock
 latin rhythms with percussion
+
+# Commented out: nothing in the library can answer these (no banjo/country, gospel, ambient or shoegaze artists).
+
+# Added: queries the library can plausibly answer (based on the artists in subset.csv)
+moody late-night R&B with falsetto vocals
+britpop guitar anthem to sing along to
+soft rock with acoustic guitar and harmonies
+trap beats with heavy 808 bass
+UK rap with hard-hitting bass
+house music with a four-on-the-floor kick
+smooth neo-soul with warm vocals
+Spanish-language reggaeton or regional Mexican
+bluesy classic rock guitar
+piano-driven pop rock with big chorus
+jazzy downtempo hip hop instrumental

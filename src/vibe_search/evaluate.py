@@ -16,12 +16,18 @@ Workflow:
 
     # 4. Compare two scored runs on the queries you fully judged for both
     python -m vibe_search.evaluate compare clap-music mini-clap
+
+Step 2 can also be done interactively, which is much faster than editing the CSV:
+    python -m vibe_search.evaluate judge
+It plays each unjudged clip and takes one keypress (1 / 0 / r replay / s skip / q quit).
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import subprocess
+import sys
 from pathlib import Path
 
 from vibe_search.embed import DEFAULT_INDEX
@@ -31,6 +37,8 @@ QUERIES = Path("eval/queries.txt")
 JUDGMENTS = Path("data/judgments.csv")
 RUNS_DIR = Path("data/eval_runs")
 K = 10
+
+AUDIO_DIR = Path("data/audio")
 
 JUDGMENT_COLUMNS = ["query", "track_id", "artist", "title", "relevant"]
 
@@ -158,6 +166,78 @@ def cmd_compare(args) -> None:
         print(f"({len(a) - len(shared)} queries left out: results still unjudged)")
 
 
+def pending_rows(judgments: dict[tuple[str, str], dict]) -> list[dict]:
+    """Rows with no 0/1 label yet, in the same order as the sheet (grouped by query)."""
+    rows = [r for r in judgments.values() if r["relevant"].strip() not in ("0", "1")]
+    return sorted(rows, key=lambda r: (r["query"], r["artist"], r["title"]))
+
+
+def find_clip(track_id: str, audio_dir: Path = AUDIO_DIR) -> Path | None:
+    # The clip extension depends on the source (Deezer = mp3, iTunes = m4a).
+    return next(iter(sorted(audio_dir.glob(f"{track_id}.*"))), None)
+
+
+def read_key() -> str:
+    """Read one keypress without waiting for Enter (macOS/Linux terminals)."""
+    import termios
+    import tty
+
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        return sys.stdin.read(1).lower()
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+def play(clip: Path) -> subprocess.Popen:
+    # afplay ships with macOS; it runs in the background so a keypress can cut it short.
+    return subprocess.Popen(["afplay", str(clip)], stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
+
+
+def cmd_judge(args) -> None:
+    judgments = read_judgments(args.judgments)
+    todo = pending_rows(judgments)
+    if args.query:
+        todo = [r for r in todo if args.query.lower() in r["query"].lower()]
+    if not todo:
+        print("Nothing left to judge.")
+        return
+    print(f"{len(todo)} pairs to judge.  1 = fits   0 = doesn't   r = replay   s = skip   q = quit\n")
+
+    done, i, last_query = 0, 0, None
+    while i < len(todo):
+        row = todo[i]
+        if row["query"] != last_query:
+            last_query = row["query"]
+            print(f"\n=== {last_query} ===")
+        clip = find_clip(row["track_id"], args.audio_dir)
+        print(f"[{i + 1}/{len(todo)}] {row['artist']} - {row['title']}", end="  ", flush=True)
+        proc = play(clip) if clip else None
+        if not clip:
+            print("(no clip found, judge from memory)", end="  ", flush=True)
+        key = ""
+        while key not in ("1", "0", "s", "q"):
+            key = read_key()
+            if key == "r" and clip:
+                proc.terminate()
+                proc = play(clip)
+        if proc:
+            proc.terminate()
+        print(key)
+        if key == "q":
+            break
+        if key in ("1", "0"):
+            row["relevant"] = key
+            done += 1
+            # Save after every answer so quitting or a crash never loses work.
+            write_judgments(list(judgments.values()), args.judgments)
+        i += 1
+    print(f"\nJudged {done} pairs. Run `evaluate score` when you're finished.")
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="vibe_search.evaluate", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -178,8 +258,13 @@ def main(argv: list[str] | None = None) -> None:
             p.add_argument("--index", type=Path, default=DEFAULT_INDEX)
             p.add_argument("--tracks", type=Path, default=DEFAULT_SUBSET)
             p.add_argument("--device")
+    judge = sub.add_parser("judge", help="listen to unjudged clips and label them with a keypress")
+    judge.add_argument("--judgments", type=Path, default=JUDGMENTS)
+    judge.add_argument("--audio-dir", type=Path, default=AUDIO_DIR)
+    judge.add_argument("--query", help="only judge queries containing this text")
     args = parser.parse_args(argv)
-    {"run": cmd_run, "score": cmd_score, "compare": cmd_compare}[args.cmd](args)
+    commands = {"run": cmd_run, "score": cmd_score, "compare": cmd_compare, "judge": cmd_judge}
+    commands[args.cmd](args)
 
 
 if __name__ == "__main__":

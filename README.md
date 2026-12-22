@@ -76,7 +76,7 @@ Then, on your Mac, search your own library with it and compare with CLAP:
 ```bash
 python -m vibe_search.embed --model models/mini-clap --out data/embeddings/mini-clap.npz
 python -m vibe_search.evaluate run --name mini-clap --index data/embeddings/mini-clap.npz
-#     ...judge the new rows in data/judgments.csv, then
+python -m vibe_search.evaluate judge      # plays each new clip; press 1 or 0
 python -m vibe_search.evaluate compare clap-baseline mini-clap
 ```
 
