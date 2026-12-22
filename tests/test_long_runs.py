@@ -120,6 +120,7 @@ def embedder(tmp_path, monkeypatch):
 
     class FakeClap:
         device = "cpu"
+        sample_rate = embed.SAMPLE_RATE
 
         def __init__(self, *args):
             pass
@@ -131,14 +132,14 @@ def embedder(tmp_path, monkeypatch):
         def embed_text(self, texts):
             return embed._l2_normalize(np.ones((1, 8)))
 
-    def load(path):
+    def load(path, sr):
         if fail_at and path.stem == fail_at[0]:
             raise KeyboardInterrupt
         return np.zeros(0) if path.stem in empty else np.array([float(path.stem[1:])])
 
     fail_at, empty = [], []
-    monkeypatch.setattr(embed, "Clap", FakeClap)
-    monkeypatch.setattr(search, "Clap", FakeClap)
+    monkeypatch.setattr(embed, "load_embedder", FakeClap)
+    monkeypatch.setattr(search, "load_embedder", FakeClap)
     monkeypatch.setattr(embed, "load_audio", load)
 
     def run(n, *extra, model="clap"):

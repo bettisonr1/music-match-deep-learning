@@ -13,7 +13,7 @@ from pathlib import Path
 
 import numpy as np
 
-from vibe_search.embed import DEFAULT_INDEX, Clap
+from vibe_search.embed import DEFAULT_INDEX, load_embedder
 from vibe_search.library import DEFAULT_LIBRARY, Track, read_library
 
 
@@ -62,10 +62,10 @@ class Searcher:
         self.tracks: dict[str, Track] = {t.track_id: t for t in read_library(tracks_path)}
         self.index = Index.load(index_path).restrict(self.tracks)
         # Queries must be embedded by the same model that embedded the clips.
-        self.clap = Clap(self.index.model_name, device)
+        self.embedder = load_embedder(self.index.model_name, device)
 
     def search(self, query: str, k: int = 10) -> list[Hit]:
-        return self.index.search(self.clap.embed_text([query])[0], k)
+        return self.index.search(self.embedder.embed_text([query])[0], k)
 
     def describe(self, hit: Hit) -> str:
         t = self.tracks.get(hit.track_id)

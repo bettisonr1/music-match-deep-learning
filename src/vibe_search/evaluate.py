@@ -14,6 +14,9 @@ Workflow:
     # 3. Score the run
     python -m vibe_search.evaluate score --name clap-music
 
+    # 4. Compare two scored runs on the queries you fully judged for both
+    python -m vibe_search.evaluate compare clap-music mini-clap
+
 Step 2 can also be done interactively, which is much faster than editing the CSV:
     python -m vibe_search.evaluate judge
 It plays each unjudged clip and takes one keypress (1 / 0 / r replay / s skip / q quit).
@@ -108,28 +111,59 @@ def cmd_run(args) -> None:
     print(f"Added {added} new pairs to judge in {args.judgments}")
 
 
-def cmd_score(args) -> None:
-    run_path = args.runs_dir / f"{args.name}.csv"
+def score_run(name: str, args) -> dict[str, tuple[float, int]]:
+    """{query: (precision@10, unjudged results)} for one saved run."""
     ranked: dict[str, list[str]] = {}
-    with open(run_path, newline="", encoding="utf-8") as f:
+    with open(args.runs_dir / f"{name}.csv", newline="", encoding="utf-8") as f:
         for r in sorted(csv.DictReader(f), key=lambda r: int(r["rank"])):
             ranked.setdefault(r["query"], []).append(r["track_id"])
 
     labels: dict[str, dict[str, str]] = {}
     for (q, tid), r in read_judgments(args.judgments).items():
         labels.setdefault(q, {})[tid] = r["relevant"]
+    return {q: precision_at_k(ids, labels.get(q, {})) for q, ids in ranked.items()}
 
-    total_p, total_unjudged = 0.0, 0
+
+def mean(values: list[float]) -> float:
+    return sum(values) / len(values) if values else 0.0
+
+
+def cmd_score(args) -> None:
+    scores = score_run(args.name, args)
     print(f"{'P@10':>5}  {'unjudged':>8}  query")
-    for q, ids in ranked.items():
-        p, unjudged = precision_at_k(ids, labels.get(q, {}))
-        total_p += p
-        total_unjudged += unjudged
+    for q, (p, unjudged) in scores.items():
         print(f"{p:5.2f}  {unjudged:8d}  {q}")
-    mean = total_p / len(ranked) if ranked else 0.0
-    print(f"\nMean P@10 for {args.name}: {mean:.3f} over {len(ranked)} queries")
-    if total_unjudged:
-        print(f"({total_unjudged} results still unjudged and counted as not relevant)")
+    judged = [p for p, unjudged in scores.values() if unjudged == 0]
+    print(f"\nMean P@10 for {args.name}: {mean(judged):.3f} over the {len(judged)} "
+          f"fully judged queries (of {len(scores)})")
+
+
+def cmd_compare(args) -> None:
+    """Two means are only comparable over the same queries, so use just those
+    where every result of both runs has been judged.
+
+    P@10 is also capped by the library: with 2 reggae tracks, no model can score
+    above 0.2 on "reggae". So a second mean leaves out queries with fewer than
+    --min-fits known matches. "Known" means judged 1 in ANY run, so it can miss
+    tracks that no model has found yet.
+    """
+    a, b = score_run(args.a, args), score_run(args.b, args)
+    shared = [q for q in a if q in b and a[q][1] == 0 and b[q][1] == 0]
+    fits = dict.fromkeys(shared, 0)
+    for (q, _), row in read_judgments(args.judgments).items():
+        if q in fits and row["relevant"].strip() == "1":
+            fits[q] += 1
+
+    print(f"{args.a:>12.12}  {args.b:>12.12}  {'known fits':>10}  query")
+    for q in shared:
+        print(f"{a[q][0]:12.2f}  {b[q][0]:12.2f}  {fits[q]:10d}  {q}")
+    enough = [q for q in shared if fits[q] >= args.min_fits]
+    for queries, label in ((shared, "queries judged for both"),
+                           (enough, f"of those with at least {args.min_fits} known fits")):
+        print(f"{mean([a[q][0] for q in queries]):12.3f}  {mean([b[q][0] for q in queries]):12.3f}  "
+              f"MEAN over {len(queries)} {label}")
+    if len(shared) < len(a):
+        print(f"({len(a) - len(shared)} queries left out: results still unjudged)")
 
 
 def pending_rows(judgments: dict[tuple[str, str], dict]) -> list[dict]:
@@ -208,9 +242,15 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="vibe_search.evaluate", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="cmd", required=True)
-    for name in ("run", "score"):
+    for name in ("run", "score", "compare"):
         p = sub.add_parser(name)
-        p.add_argument("--name", default="clap-music", help="label for this model/config")
+        if name == "compare":
+            p.add_argument("a")
+            p.add_argument("b")
+            p.add_argument("--min-fits", type=int, default=5,
+                           help="also report the mean over queries with this many known matches")
+        else:
+            p.add_argument("--name", default="clap-music", help="label for this model/config")
         p.add_argument("--judgments", type=Path, default=JUDGMENTS)
         p.add_argument("--runs-dir", type=Path, default=RUNS_DIR)
         if name == "run":
@@ -223,7 +263,8 @@ def main(argv: list[str] | None = None) -> None:
     judge.add_argument("--audio-dir", type=Path, default=AUDIO_DIR)
     judge.add_argument("--query", help="only judge queries containing this text")
     args = parser.parse_args(argv)
-    {"run": cmd_run, "score": cmd_score, "judge": cmd_judge}[args.cmd](args)
+    commands = {"run": cmd_run, "score": cmd_score, "compare": cmd_compare, "judge": cmd_judge}
+    commands[args.cmd](args)
 
 
 if __name__ == "__main__":
