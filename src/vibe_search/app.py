@@ -7,8 +7,7 @@ Usage:
     python -m vibe_search.app
 
 Every index in `data/embeddings/` shows up in the app's "Model" menu, so a
-second model appears next to CLAP once its clip vectors are saved there and
-`Searcher` knows how to load its text encoder.
+second model appears next to CLAP once its clip vectors are saved there.
 """
 
 from __future__ import annotations
