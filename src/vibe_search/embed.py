@@ -8,6 +8,7 @@ nearest clip vectors".
 
 Usage:
     python -m vibe_search.embed                       # embeds every matched clip
+                                                      # (clips already in the index are skipped)
     python -m vibe_search.embed --model laion/clap-htsat-unfused --out data/embeddings/clap-general.npz
     python -m vibe_search.embed --model models/mini-clap --out data/embeddings/mini-clap.npz
 
@@ -18,12 +19,14 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import subprocess
 from pathlib import Path
 
 import numpy as np
 
 from vibe_search.audio import MATCHES_CSV
+from vibe_search.library import atomic_open
 
 # LAION trained this checkpoint on music and speech, so it should understand
 # genre / mood / instrument language better than the general-audio CLAP
@@ -39,6 +42,7 @@ DEFAULT_INDEX = Path("data/embeddings/clap.npz")
 SAMPLE_RATE = 48_000  # CLAP's audio encoder expects 48 kHz mono
 CHUNK_S = 10.0        # CLAP was trained on 10 s windows
 MIN_CHUNK_S = 3.0     # drop a trailing scrap shorter than this
+SAVE_EVERY = 100      # clips between saves, so an interrupted run loses little
 
 
 def pick_device() -> str:
@@ -155,10 +159,41 @@ def matched_clips(matches_csv: Path) -> list[tuple[str, Path]]:
                 if r["status"] == "matched" and r["audio_path"]]
 
 
-def save_index(path: Path, track_ids: list[str], vectors: np.ndarray, model_name: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez(path, track_ids=np.array(track_ids), vectors=vectors.astype(np.float32),
-             model_name=np.array(model_name))
+def weights_id(model_name: str) -> str:
+    """A hash of the weights if the model is a local folder, else "".
+
+    A model we train ourselves keeps its folder name when it is retrained, but
+    its old vectors are then meaningless: vectors are only comparable when the
+    exact same weights made them. The name alone can't tell us that.
+    """
+    folder = Path(model_name)
+    if not folder.is_dir():
+        return ""
+    digest = hashlib.sha256()
+    for path in sorted(p for p in folder.iterdir() if p.is_file()):
+        with open(path, "rb") as f:
+            digest.update(hashlib.file_digest(f, "sha256").digest())
+    return digest.hexdigest()
+
+
+def save_index(path: Path, track_ids: list[str], vectors: np.ndarray, model_name: str,
+               weights: str = "") -> None:
+    # Passing an open file also stops NumPy from adding its own ".npz" suffix.
+    with atomic_open(path, "wb") as f:
+        np.savez(f, track_ids=np.array(track_ids), vectors=vectors.astype(np.float32),
+                 model_name=np.array(model_name), weights=np.array(weights))
+
+
+def load_reusable(path: Path, model_name: str, weights: str = "") -> dict[str, np.ndarray]:
+    """Vectors already in the index, if this same model made them."""
+    if not path.exists():
+        return {}
+    data = np.load(path)
+    saved_weights = str(data["weights"]) if "weights" in data else ""
+    if (str(data["model_name"]), saved_weights) != (model_name, weights):
+        print(f"{path} was made by a different model or version; embedding every clip again")
+        return {}
+    return dict(zip(data["track_ids"].tolist(), data["vectors"]))
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -168,30 +203,54 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--out", type=Path, default=DEFAULT_INDEX)
     parser.add_argument("--device", help="cuda, mps or cpu (default: best available)")
+    parser.add_argument("--rebuild", action="store_true",
+                        help="embed every clip again, even those already in the index")
     args = parser.parse_args(argv)
 
-    clips = matched_clips(args.matches)
+    weights = weights_id(args.model)
+    vectors = {} if args.rebuild else load_reusable(args.out, args.model, weights)
+    matched = matched_clips(args.matches)
+    clips = [(track_id, path) for track_id, path in matched if track_id not in vectors]
+    print(f"{len(matched)} clips: {len(matched) - len(clips)} already embedded, {len(clips)} to go")
+    if not clips:
+        return
     embedder = load_embedder(args.model, args.device)
     print(f"Embedding {len(clips)} clips with {args.model} on {embedder.device}")
 
-    ids, vecs = [], []
-    for i, (track_id, path) in enumerate(clips, 1):
-        if not path.exists():
-            print(f"  missing file, skipped: {path}")
-            continue
-        try:
-            vecs.append(embedder.embed_audio(load_audio(path, embedder.sample_rate)))
-        except subprocess.CalledProcessError as e:
-            print(f"  could not decode {path}: {e.stderr.decode(errors='ignore')[:200]}")
-            continue
-        ids.append(track_id)
-        if i % 25 == 0:
-            print(f"  {i}/{len(clips)}")
+    def save():
+        if vectors:
+            save_index(args.out, list(vectors), np.stack(list(vectors.values())), args.model,
+                       weights)
 
-    vectors = np.stack(vecs)
-    save_index(args.out, ids, vectors, args.model)
-    print(f"Saved {len(ids)} vectors of size {vectors.shape[1]} to {args.out}")
-    print(f"Mean cosine similarity between clips: {check_spread(vectors):.3f}")
+    try:
+        for i, (track_id, path) in enumerate(clips, 1):
+            if not path.exists():
+                print(f"  missing file, skipped: {path}")
+                continue
+            try:
+                wave = load_audio(path, embedder.sample_rate)
+            except subprocess.CalledProcessError as e:
+                print(f"  could not decode {path}: {e.stderr.decode(errors='ignore')[:200]}")
+                continue
+            if not len(wave):
+                print(f"  no audio in file, skipped: {path}")
+                continue
+            vectors[track_id] = embedder.embed_audio(wave)
+            if i % 25 == 0:
+                print(f"  {i}/{len(clips)}")
+            if i % SAVE_EVERY == 0:
+                save()
+    except KeyboardInterrupt:
+        save()
+        print("\nPaused. Run the same command to carry on.")
+        return
+
+    save()
+    if not vectors:
+        parser.exit(1, "No clips could be embedded.\n")
+    matrix = np.stack(list(vectors.values()))
+    print(f"Saved {len(vectors)} vectors of size {matrix.shape[1]} to {args.out}")
+    print(f"Mean cosine similarity between clips: {check_spread(matrix):.3f}")
 
 
 if __name__ == "__main__":
