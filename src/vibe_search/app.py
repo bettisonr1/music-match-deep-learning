@@ -21,7 +21,7 @@ import gradio as gr
 
 from vibe_search.audio import MATCHES_CSV
 from vibe_search.embed import DEFAULT_INDEX, matched_clips
-from vibe_search.library import DEFAULT_SUBSET
+from vibe_search.library import DEFAULT_LIBRARY
 from vibe_search.playlist import (
     PLAYLIST_DIR,
     PlaylistItem,
@@ -204,7 +204,7 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="vibe_search.app", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--index", type=Path, default=DEFAULT_INDEX)
-    parser.add_argument("--tracks", type=Path, default=DEFAULT_SUBSET)
+    parser.add_argument("--tracks", type=Path, default=DEFAULT_LIBRARY)
     parser.add_argument("--matches", type=Path, default=MATCHES_CSV)
     parser.add_argument("--device", help="cuda, mps or cpu (default: best available)")
     parser.add_argument("--port", type=int, help="default: first free port from 7860")
@@ -222,7 +222,7 @@ def main(argv: list[str] | None = None) -> None:
         return Searcher(path, args.tracks, args.device)
 
     print("Loading the model...")
-    get_searcher(args.index)
+    print(f"Playlists can use {len(get_searcher(args.index).index.track_ids)} tracks.")
     app = build_app(find_indexes(args.index), dict(matched_clips(args.matches)), get_searcher)
     # Listens on 127.0.0.1 only, so nobody else on the network can open it.
     app.launch(server_name="127.0.0.1", server_port=args.port, inbrowser=not args.no_browser,

@@ -71,6 +71,9 @@ def cmd_run(args) -> None:
     from vibe_search.search import Searcher
 
     searcher = Searcher(args.index, args.tracks, args.device)
+    # Precision depends on which tracks can be found, so two runs are only
+    # comparable if they searched the same ones: by default the fixed subset.
+    print(f"Searching {len(searcher.index.track_ids)} tracks from {args.tracks}")
     queries = read_queries(args.queries)
     judgments = read_judgments(args.judgments)
     run_rows, added = [], 0
