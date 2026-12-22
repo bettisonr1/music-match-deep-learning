@@ -9,6 +9,7 @@ nearest clip vectors".
 Usage:
     python -m vibe_search.embed                       # embeds every matched clip
     python -m vibe_search.embed --model laion/clap-htsat-unfused --out data/embeddings/clap-general.npz
+    python -m vibe_search.embed --model models/mini-clap --out data/embeddings/mini-clap.npz
 
 Needs ffmpeg on the PATH to decode .m4a/.mp3 (on a Mac: `brew install ffmpeg`).
 """
@@ -50,11 +51,14 @@ def pick_device() -> str:
     return "cpu"
 
 
-def load_audio(path: Path, sr: int = SAMPLE_RATE) -> np.ndarray:
-    """Decode any audio file to a mono float32 waveform at `sr` using ffmpeg."""
-    cmd = ["ffmpeg", "-v", "error", "-i", str(path), "-f", "f32le", "-ac", "1",
-           "-ar", str(sr), "pipe:1"]
-    out = subprocess.run(cmd, capture_output=True, check=True).stdout
+def load_audio(source: Path | bytes, sr: int = SAMPLE_RATE) -> np.ndarray:
+    """Decode an audio file (a path, or the file's bytes) to a mono float32
+    waveform at `sr` using ffmpeg."""
+    in_memory = isinstance(source, bytes)
+    cmd = ["ffmpeg", "-v", "error", "-i", "pipe:0" if in_memory else str(source),
+           "-f", "f32le", "-ac", "1", "-ar", str(sr), "pipe:1"]
+    out = subprocess.run(cmd, input=source if in_memory else None,
+                         capture_output=True, check=True).stdout
     return np.frombuffer(out, dtype=np.float32)
 
 
@@ -87,6 +91,8 @@ def _l2_normalize(x: np.ndarray) -> np.ndarray:
 class Clap:
     """Thin wrapper around the Hugging Face CLAP model for both modalities."""
 
+    sample_rate = SAMPLE_RATE
+
     def __init__(self, model_name: str = DEFAULT_MODEL, device: str | None = None):
         import torch
         from transformers import ClapModel, ClapProcessor
@@ -115,6 +121,15 @@ class Clap:
         chunk_vecs = _l2_normalize(feats.float().cpu().numpy())
         # Similarity is measured by cosine, so normalise again after averaging.
         return _l2_normalize(chunk_vecs.mean(axis=0))
+
+
+def load_embedder(name: str, device: str | None = None):
+    """CLAP by its Hugging Face name, or our own model by its folder."""
+    if (Path(name) / "mini_clap.pt").exists():
+        from vibe_search.model import MiniClapEmbedder
+
+        return MiniClapEmbedder(name, device)
+    return Clap(name, device)
 
 
 def check_spread(vectors: np.ndarray) -> float:
@@ -156,8 +171,8 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     clips = matched_clips(args.matches)
-    clap = Clap(args.model, args.device)
-    print(f"Embedding {len(clips)} clips with {args.model} on {clap.device}")
+    embedder = load_embedder(args.model, args.device)
+    print(f"Embedding {len(clips)} clips with {args.model} on {embedder.device}")
 
     ids, vecs = [], []
     for i, (track_id, path) in enumerate(clips, 1):
@@ -165,7 +180,7 @@ def main(argv: list[str] | None = None) -> None:
             print(f"  missing file, skipped: {path}")
             continue
         try:
-            vecs.append(clap.embed_audio(load_audio(path)))
+            vecs.append(embedder.embed_audio(load_audio(path, embedder.sample_rate)))
         except subprocess.CalledProcessError as e:
             print(f"  could not decode {path}: {e.stderr.decode(errors='ignore')[:200]}")
             continue
