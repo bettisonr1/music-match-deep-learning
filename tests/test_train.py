@@ -101,6 +101,22 @@ def test_both_stages_train_save_and_reload(tmp_path):
     assert T.evaluate(model, features, "cpu")["val_loss"] == pytest.approx(best["val_loss"], abs=1e-5)
 
 
+def test_training_that_only_hurts_keeps_the_starting_model(tmp_path):
+    model = MiniClap(encoders=tiny_encoders())
+    model.freeze_encoders()
+    start = model.audio_proj.net[1].weight.detach().clone()
+    args = T.parse_args(["heads", "--epochs", "2", "--device", "cpu"])
+    scores = iter([0.5, 0.4, 0.3])
+
+    def batches():
+        yield model.audio_proj(torch.randn(4, 16)), model.text_proj(torch.randn(4, 16))
+
+    groups = [{"params": [p for p in model.parameters() if p.requires_grad], "lr": 0.1}]
+    best = T.fit(model, batches, 1, lambda: {"val_loss": 1.0, "R@10": next(scores)}, groups, args, tmp_path)
+    assert best["epoch"] == 0
+    assert torch.equal(load_model(tmp_path, tiny_encoders()).audio_proj.net[1].weight, start)
+
+
 def test_save_skips_frozen_weights(tmp_path):
     model = MiniClap(encoders=tiny_encoders())
     model.freeze_encoders()

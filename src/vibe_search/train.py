@@ -155,9 +155,12 @@ def fit(model: MiniClap, batches, steps_per_epoch: int, validate, groups: list[d
     scaler = torch.amp.GradScaler("cuda", enabled=args.device == "cuda")
     params = [p for g in groups for p in g["params"]]
 
-    before = validate()
-    print(f"before training: val R@10 {before['R@10']:.3f}")
-    best, history = {"R@10": -1.0}, []
+    settings = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
+    # The starting point counts as epoch 0. If training only makes things worse
+    # (fine-tuning can), we keep what we started with.
+    best, history = {"epoch": 0, **validate()}, []
+    save_model(model, out, {"settings": settings, "validation": best})
+    print(f"before training: val R@10 {best['R@10']:.3f}")
     for epoch in range(1, args.epochs + 1):
         model.train()
         start, losses = time.time(), []
@@ -183,7 +186,6 @@ def fit(model: MiniClap, batches, steps_per_epoch: int, validate, groups: list[d
         improved = row["R@10"] > best["R@10"]
         if improved:
             best = row
-            settings = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
             save_model(model, out, {"settings": settings, "validation": row})
         print(f"epoch {epoch:2d}  train loss {row['train_loss']:.3f}  val loss {row['val_loss']:.3f}  "
               f"val R@10 {row['R@10']:.3f}  {row['seconds']:.0f}s{'  <- best' if improved else ''}", flush=True)
