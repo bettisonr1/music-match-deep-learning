@@ -2,7 +2,7 @@
 
 Search your music library by vibe: type "rainy day jazz, slow and warm" and get matching tracks, using audio-text (CLAP-style) embeddings. A learning project alongside the NVIDIA Generative AI Multimodal certification.
 
-Status: step 2 (pretrained CLAP baseline). See [PLAN.md](PLAN.md).
+Status: pretrained CLAP baseline (step 2) and playlist app (step 4). See [PLAN.md](PLAN.md).
 
 ## Setup
 
@@ -57,5 +57,18 @@ python -m vibe_search.evaluate score --name clap-baseline
 Judgments are stored per (query, track) pair, so a later model only needs its new
 pairs judged. To try another checkpoint, write to a different index file:
 `python -m vibe_search.embed --model laion/clap-htsat-unfused --out data/embeddings/clap-general.npz`.
+
+## Step 4: playlist app
+
+A local web app: describe a mood, get a playlist from your library, listen to the
+previews, remove what doesn't fit, and save it. It needs the files from steps 1 and 2.
+
+```bash
+pip install -e ".[dev]"      # again, to pick up Gradio
+python -m vibe_search.app    # opens in your browser
+```
+
+Saved playlists are CSV files in `data/playlists/`. If `data/embeddings/` holds more than
+one index, the app shows a menu to switch between models.
 
 Run the tests with `pytest`.
