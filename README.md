@@ -59,3 +59,16 @@ pairs judged. To try another checkpoint, write to a different index file:
 `python -m vibe_search.embed --model laion/clap-htsat-unfused --out data/embeddings/clap-general.npz`.
 
 Run the tests with `pytest`.
+
+## Step 4: playlist app
+
+A local web app: describe a mood, get a playlist from your library, listen to the
+previews, remove what doesn't fit, and save it. It needs the files from steps 1 and 2.
+
+```bash
+pip install -e ".[dev]"      # again, to pick up Gradio
+python -m vibe_search.app    # opens in your browser
+```
+
+Saved playlists are CSV files in `data/playlists/`. If `data/embeddings/` holds more than
+one index, the app shows a menu to switch between models.
