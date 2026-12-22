@@ -9,12 +9,28 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import os
 import random
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
 DEFAULT_LIBRARY = Path("data/library.csv")
 DEFAULT_SUBSET = Path("data/subset.csv")
+
+
+@contextmanager
+def atomic_open(path: Path, mode: str = "w", **kwargs):
+    """Write to a temporary file, then swap it into place.
+
+    Long runs save their progress often. If one is interrupted in the middle of
+    a save, the previous version survives instead of a half-written file.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".part")
+    with open(tmp, mode, **kwargs) as f:
+        yield f
+    os.replace(tmp, path)
 
 
 @dataclass
@@ -66,8 +82,7 @@ def read_library(path: Path) -> list[Track]:
 
 
 def write_library(tracks: list[Track], path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", newline="", encoding="utf-8") as f:
+    with atomic_open(path, newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=COLUMNS)
         writer.writeheader()
         for t in tracks:

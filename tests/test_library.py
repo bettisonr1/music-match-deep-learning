@@ -1,4 +1,7 @@
-from vibe_search.ingest import fetch_saved_tracks, track_from_spotify
+import pytest
+
+from vibe_search import ingest
+from vibe_search.ingest import fetch_saved_tracks, merge_previous, track_from_spotify
 from vibe_search.library import Track, make_track_id, read_library, sample_subset, write_library
 
 
@@ -66,6 +69,29 @@ class FakeSpotify:
 
 
 def test_fetch_saved_tracks_pages_and_skips_local_files():
-    tracks, artist_ids = fetch_saved_tracks(FakeSpotify())
+    tracks, artist_ids, complete = fetch_saved_tracks(FakeSpotify())
+    assert complete
     assert [t.track_id for t in tracks] == ["a", "b"]
     assert artist_ids == {"a": "art-Band", "b": "art-Other"}
+
+
+def test_partial_import_keeps_older_tracks_and_known_genres():
+    old = [Track("a", "A", "x", genres="jazz"), Track("b", "B", "y")]
+    new = [Track("c", "C", "z"), Track("a", "A", "x")]
+    partial = merge_previous(new, old, complete=False)
+    assert [t.track_id for t in partial] == ["c", "a", "b"]
+    assert partial[1].genres == "jazz"
+    assert [t.track_id for t in merge_previous(new, old, complete=True)] == ["c", "a"]
+
+
+def test_subset_is_not_replaced_by_accident(tmp_path):
+    library, out = tmp_path / "library.csv", tmp_path / "subset.csv"
+    write_library([Track(str(i), f"t{i}", "a") for i in range(20)], library)
+    args = ["subset", "--n", "5", "--library", str(library), "--out", str(out)]
+    ingest.main(args)
+    before = out.read_text()
+    with pytest.raises(SystemExit):
+        ingest.main([*args, "--seed", "1"])
+    assert out.read_text() == before
+    ingest.main([*args, "--seed", "1", "--force"])
+    assert out.read_text() != before
