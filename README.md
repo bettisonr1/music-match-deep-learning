@@ -28,9 +28,9 @@ python -m vibe_search.ingest csv my_tracks.csv
 # 1b. Pick a reproducible 200-track subset -> data/subset.csv
 python -m vibe_search.ingest subset --n 200
 
-# 1c. Find iTunes/Deezer 30s previews -> data/audio/ and data/matches.csv
+# 1c. Find Deezer/iTunes 30s previews -> data/audio/ and data/matches.csv
 python -m vibe_search.audio --limit 10   # trial run first
-python -m vibe_search.audio              # the rest (about 3s per track; safe to re-run)
+python -m vibe_search.audio              # the rest (about 1s per track; safe to re-run)
 ```
 
 Check the "lowest-confidence matches" it prints, and look through `data/matches.csv`
@@ -59,6 +59,27 @@ pairs judged. To try another checkpoint, write to a different index file:
 `python -m vibe_search.embed --model laion/clap-htsat-unfused --out data/embeddings/clap-general.npz`.
 
 Run the tests with `pytest`.
+
+## Use the whole library
+
+Steps 1 and 2 start with a 200-track subset. To search and make playlists from everything:
+
+```bash
+# Only if data/library.csv doesn't have all your Liked Songs yet
+python -m vibe_search.ingest spotify --no-genres
+
+# caffeinate keeps the Mac awake while the command runs
+caffeinate -i python -m vibe_search.audio --tracks data/library.csv
+caffeinate -i python -m vibe_search.embed
+```
+
+You can stop either long command with Ctrl-C and run it again to carry on. Both skip tracks
+that are already done, so the same commands also pick up songs you like later. Allow about
+1 MB of disk per track.
+
+`data/subset.csv` stays the evaluation set: `vibe_search.evaluate` searches only those tracks,
+however many are in the index, so its scores remain comparable. Search and the playlist app
+use everything in `data/library.csv`.
 
 ## Step 4: playlist app
 

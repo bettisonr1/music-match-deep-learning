@@ -11,7 +11,7 @@ Usage:
     # Or skip Spotify and normalise a CSV you wrote yourself (title,artist columns)
     python -m vibe_search.ingest csv my_tracks.csv
 
-    # Then pick a reproducible subset for the MVP
+    # Then pick a reproducible subset, used for evaluation
     python -m vibe_search.ingest subset --n 200
 """
 
@@ -101,8 +101,12 @@ def track_from_spotify(item: dict) -> Track:
     )
 
 
-def fetch_saved_tracks(sp, limit: int | None = None) -> tuple[list[Track], dict[str, str]]:
-    """Page through Liked Songs. Returns tracks and a track_id -> artist_id map."""
+def fetch_saved_tracks(sp, limit: int | None = None) -> tuple[list[Track], dict[str, str], bool]:
+    """Page through Liked Songs, newest first.
+
+    Returns tracks, a track_id -> artist_id map, and whether we reached the end
+    of the list (False if `limit` or a rate limit cut it short).
+    """
     tracks: list[Track] = []
     artist_ids: dict[str, str] = {}
     page = call_with_backoff(sp.current_user_saved_tracks, limit=50)
@@ -116,7 +120,7 @@ def fetch_saved_tracks(sp, limit: int | None = None) -> tuple[list[Track], dict[
             if t.get("artists"):
                 artist_ids[t["id"]] = t["artists"][0]["id"]
             if limit and len(tracks) >= limit:
-                return tracks, artist_ids
+                return tracks, artist_ids, False
         print(f"  fetched {len(tracks)} tracks...")
         # Pace ourselves so we stay under the rolling rate limit instead of
         # bouncing off it (each bounce costs a multi-second wait anyway).
@@ -127,8 +131,25 @@ def fetch_saved_tracks(sp, limit: int | None = None) -> tuple[list[Track], dict[
             # Keep what we have rather than losing it; re-run after the cooldown.
             print(f"  STOPPED EARLY: Spotify rate limit, retry in ~{e.retry_after_s / 3600:.1f}h. "
                   f"Keeping the {len(tracks)} tracks fetched so far.")
-            break
-    return tracks, artist_ids
+            return tracks, artist_ids, False
+    return tracks, artist_ids, True
+
+
+def merge_previous(tracks: list[Track], previous: list[Track], complete: bool) -> list[Track]:
+    """Combine a new import with the library file from last time.
+
+    Genres cost one request per artist, so known ones are carried over. After a
+    partial import we also keep the old tracks it didn't reach; after a complete
+    one, a track that is missing was un-liked, so it goes.
+    """
+    old = {t.track_id: t for t in previous}
+    for t in tracks:
+        if t.track_id in old:
+            t.genres = t.genres or old[t.track_id].genres
+    if complete:
+        return tracks
+    fetched = {t.track_id for t in tracks}
+    return tracks + [t for t in previous if t.track_id not in fetched]
 
 
 def add_genres(sp, tracks: list[Track], artist_ids: dict[str, str]) -> None:
@@ -140,7 +161,7 @@ def add_genres(sp, tracks: list[Track], artist_ids: dict[str, str]) -> None:
     cache: dict[str, str] = {}
     for t in tracks:
         aid = artist_ids.get(t.track_id)
-        if not aid:
+        if not aid or t.genres:
             continue
         if aid not in cache:
             try:
@@ -175,12 +196,17 @@ def main(argv: list[str] | None = None) -> None:
     p_sub.add_argument("--seed", type=int, default=0)
     p_sub.add_argument("--library", type=Path, default=DEFAULT_LIBRARY)
     p_sub.add_argument("--out", type=Path, default=DEFAULT_SUBSET)
+    p_sub.add_argument("--force", action="store_true", help="replace an existing subset")
 
     args = parser.parse_args(argv)
 
     if args.cmd == "spotify":
         sp = spotify_client()
-        tracks, artist_ids = fetch_saved_tracks(sp, limit=args.limit)
+        tracks, artist_ids, complete = fetch_saved_tracks(sp, limit=args.limit)
+        previous = read_library(args.out) if args.out.exists() else []
+        tracks = merge_previous(tracks, previous, complete)
+        # Save before the slow genre lookups, so interrupting them loses no tracks.
+        write_library(tracks, args.out)
         if not args.no_genres:
             add_genres(sp, tracks, artist_ids)
         write_library(tracks, args.out)
@@ -190,6 +216,11 @@ def main(argv: list[str] | None = None) -> None:
         write_library(tracks, args.out)
         print(f"Wrote {len(tracks)} tracks to {args.out}")
     elif args.cmd == "subset":
+        # The subset is the evaluation set. A new sample would make old scores
+        # and judgments useless for comparison, so don't replace it by accident.
+        if args.out.exists() and not args.force:
+            parser.exit(1, f"{args.out} already exists and earlier evaluation results depend "
+                           "on it. Use --force to replace it.\n")
         tracks = read_library(args.library)
         subset = sample_subset(tracks, args.n, seed=args.seed)
         write_library(subset, args.out)

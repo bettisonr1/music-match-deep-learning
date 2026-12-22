@@ -1,15 +1,18 @@
 """Phase 2: find a legal 30-second preview clip for each track.
 
-Spotify gives no audio, so for each track we search the iTunes Search API and
-then Deezer, pick the best-matching result, and cache its preview clip in
+Spotify gives no audio, so for each track we search Deezer and then the iTunes
+Search API, pick the best-matching result, and cache its preview clip in
 `data/audio/`. Both APIs are free, need no key, and are used here for personal,
 non-commercial use only.
 
 Every decision is logged to `data/matches.csv` so mismatches can be spot-checked.
 
 Usage:
-    python -m vibe_search.audio                 # match data/subset.csv
-    python -m vibe_search.audio --limit 10      # quick trial run
+    python -m vibe_search.audio                              # match data/subset.csv
+    python -m vibe_search.audio --tracks data/library.csv    # the whole library
+    python -m vibe_search.audio --limit 10                   # quick trial run
+
+Safe to stop with Ctrl-C at any time: the same command carries on where it left off.
 """
 
 from __future__ import annotations
@@ -25,7 +28,7 @@ from pathlib import Path
 
 import requests
 
-from vibe_search.library import DEFAULT_SUBSET, Track, read_library
+from vibe_search.library import DEFAULT_SUBSET, Track, atomic_open, read_library
 
 AUDIO_DIR = Path("data/audio")
 MATCHES_CSV = Path("data/matches.csv")
@@ -36,6 +39,13 @@ DEEZER_URL = "https://api.deezer.com/search"
 # iTunes allows roughly 20 searches a minute; stay under it.
 ITUNES_DELAY_S = 3.2
 DEEZER_DELAY_S = 0.2
+
+# Deezer first: it allows 50 requests per 5 seconds, so a library of thousands
+# takes minutes instead of hours. iTunes then only sees what Deezer couldn't match.
+SOURCES = ("deezer", "itunes")
+
+THROTTLE_WAITS_S = (15, 60)  # pauses before retrying when an API says "slow down"
+MAX_FAILURES_IN_A_ROW = 10   # then assume we are offline or blocked, and stop
 
 # A candidate must clear all three to be accepted. Tuned to prefer "no clip"
 # over "wrong song", since a wrong clip silently poisons the search index.
@@ -142,13 +152,35 @@ def parse_deezer(payload: dict) -> list[Candidate]:
     ]
 
 
+def get_json(session: requests.Session, url: str, params: dict) -> dict:
+    """GET a search API, pausing and retrying when it says we are too fast."""
+    for wait in (*THROTTLE_WAITS_S, None):
+        resp = session.get(url, params=params, timeout=20)
+        payload = {}
+        throttled = resp.status_code in (403, 429)  # iTunes uses either
+        if not throttled:
+            resp.raise_for_status()
+            payload = resp.json()
+            # Deezer reports errors inside a normal 200 response. Without this
+            # check, "quota exceeded" (code 4) would look like "no such song".
+            error = payload.get("error")
+            throttled = bool(error) and error.get("code") == 4
+            if error and not throttled:
+                raise requests.RequestException(f"API error: {error}")
+        if not throttled:
+            return payload
+        if wait is not None:
+            print(f"    asked to slow down; waiting {wait}s...")
+            time.sleep(wait)
+    raise requests.RequestException("still rate limited after waiting")
+
+
 def search_itunes(session: requests.Session, track: Track, country: str) -> list[Candidate]:
     params = {"term": f"{track.artist} {normalize(track.title)}", "entity": "song",
               "limit": 10, "country": country}
-    resp = session.get(ITUNES_URL, params=params, timeout=20)
-    resp.raise_for_status()
+    payload = get_json(session, ITUNES_URL, params)
     time.sleep(ITUNES_DELAY_S)
-    return parse_itunes(resp.json())
+    return parse_itunes(payload)
 
 
 def search_deezer(session: requests.Session, track: Track) -> list[Candidate]:
@@ -156,10 +188,9 @@ def search_deezer(session: requests.Session, track: Track) -> list[Candidate]:
     queries = [f'artist:"{track.artist}" track:"{normalize(track.title)}"',
                f"{track.artist} {normalize(track.title)}"]
     for q in queries:
-        resp = session.get(DEEZER_URL, params={"q": q, "limit": 10}, timeout=20)
-        resp.raise_for_status()
+        payload = get_json(session, DEEZER_URL, {"q": q, "limit": 10})
         time.sleep(DEEZER_DELAY_S)
-        cands = parse_deezer(resp.json())
+        cands = parse_deezer(payload)
         if cands:
             return cands
     return []
@@ -185,7 +216,7 @@ def match_track(session, track: Track, audio_dir: Path, country: str) -> dict:
     row = {c: "" for c in MATCH_COLUMNS}
     row.update(track_id=track.track_id, title=track.title, artist=track.artist,
                status="unmatched")
-    for source in ("itunes", "deezer"):
+    for source in SOURCES:
         try:
             cands = (search_itunes(session, track, country) if source == "itunes"
                      else search_deezer(session, track))
@@ -220,11 +251,19 @@ def load_previous(path: Path) -> dict[str, dict]:
 
 
 def write_matches(rows: list[dict], path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", newline="", encoding="utf-8") as f:
+    with atomic_open(path, newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=MATCH_COLUMNS)
         writer.writeheader()
         writer.writerows(rows)
+
+
+def is_done(row: dict | None, retry_unmatched: bool = False) -> bool:
+    """Can this earlier result be kept? Errors never can: they are always retried."""
+    if row is None:
+        return False
+    if row["status"] == "matched":
+        return Path(row["audio_path"]).exists()
+    return row["status"] == "unmatched" and not retry_unmatched
 
 
 def report(rows: list[dict]) -> None:
@@ -255,29 +294,31 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     tracks = read_library(args.tracks)[: args.limit]
-    previous = load_previous(args.matches)
+    # Every result so far, including tracks outside this list: the subset and the
+    # full library share one matches file, and neither run may drop the other's rows.
+    results = load_previous(args.matches)
+    todo = [t for t in tracks if not is_done(results.get(t.track_id), args.retry)]
+    # New tracks first, so a few that fail every time can't hold up the rest.
+    todo.sort(key=lambda t: t.track_id in results)
+    print(f"{len(tracks)} tracks: {len(tracks) - len(todo)} already done, {len(todo)} to go")
+
     session = requests.Session()
     session.headers["User-Agent"] = "vibe-search/0.1 (personal project)"
-
-    rows = []
-    for i, track in enumerate(tracks, 1):
-        prev = previous.get(track.track_id)
-        # Resume: keep earlier results whose clip is still on disk, and earlier
-        # "unmatched" verdicts unless --retry. Errors are always retried.
-        if prev and prev["status"] == "matched" and Path(prev["audio_path"]).exists():
-            rows.append(prev)
-            continue
-        if prev and prev["status"] == "unmatched" and not args.retry:
-            rows.append(prev)
-            continue
-        print(f"[{i}/{len(tracks)}] {track.artist} - {track.title}")
-        rows.append(match_track(session, track, args.audio_dir, args.country))
-        # Save as we go so Ctrl-C loses nothing (keeping not-yet-visited old rows).
-        pending = [previous[t.track_id] for t in tracks[i:] if t.track_id in previous]
-        write_matches(rows + pending, args.matches)
-
-    write_matches(rows, args.matches)
-    report(rows)
+    failures = 0
+    try:
+        for i, track in enumerate(todo, 1):
+            print(f"[{i}/{len(todo)}] {track.artist} - {track.title}")
+            row = match_track(session, track, args.audio_dir, args.country)
+            results[track.track_id] = row
+            write_matches(list(results.values()), args.matches)
+            failures = failures + 1 if row["status"] == "error" else 0
+            if failures == MAX_FAILURES_IN_A_ROW:
+                print(f"\nSTOPPED: {failures} errors in a row. Check your connection, then run "
+                      "the same command to carry on.")
+                break
+    except KeyboardInterrupt:
+        print("\nPaused. Run the same command to carry on.")
+    report([results[t.track_id] for t in tracks if t.track_id in results])
 
 
 if __name__ == "__main__":
